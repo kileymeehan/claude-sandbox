@@ -95,5 +95,31 @@
       "notes": "Password gate on (password is in case-stories/README.md). Rebuild with python3 build.py. kiley-website links here on localhost.",
       "command": "python3 serve.py 8107"
     }
+  },
+  "layout": {
+    "ungrouped": [
+      "Blupi-App",
+      "case-stories",
+      "kiley-website",
+      "design-system",
+      "inspo-browser",
+      "pageant-movies",
+      "songbook",
+      "songwriting-tools",
+      "rank-and-file",
+      "New Portfolio",
+      "misc",
+      "bookshelf"
+    ],
+    "sections": [
+      {
+        "id": "smxf3z2gv",
+        "name": "Website and Portfolio",
+        "collapsed": false,
+        "items": [
+          "portfolio"
+        ]
+      }
+    ]
   }
 }

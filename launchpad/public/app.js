@@ -1,12 +1,15 @@
-const grid = document.getElementById('grid');
+const board = document.getElementById('board');
 const search = document.getElementById('search');
 const summary = document.getElementById('summary');
 const toastEl = document.getElementById('toast');
 
 let projects = [];
+let layout = { ungrouped: [], sections: [] }; // saved in projects.json
 let sort = localStorage.getItem('launchpad.sort') || 'recent';
 const rendered = new Map(); // id -> { el, html }
+const groups = new Map();   // section id ('' = Unsorted) -> { el, grid, head }
 const busy = new Set();     // ids with an action in flight
+let dragging = null;        // { kind: 'card' | 'section', el } while a drag is in progress
 
 // ---------- data ----------
 
@@ -20,6 +23,7 @@ async function api(path, opts = {}) {
 async function load(refresh) {
   try {
     projects = await api('/api/projects' + (refresh ? '?refresh' : ''));
+    if (!load.hasLayout) { layout = await api('/api/layout'); load.hasLayout = true; }
     render();
   } catch {
     summary.textContent = 'Lost connection to the Launchpad server';
@@ -70,6 +74,9 @@ function toast(msg) {
 
 // ---------- render ----------
 
+const GRIP_DOTS = '<svg viewBox="0 0 10 16" aria-hidden="true"><circle cx="2.5" cy="3" r="1.4"/><circle cx="7.5" cy="3" r="1.4"/><circle cx="2.5" cy="8" r="1.4"/><circle cx="7.5" cy="8" r="1.4"/><circle cx="2.5" cy="13" r="1.4"/><circle cx="7.5" cy="13" r="1.4"/></svg>';
+const GRIP = (kind, label) => `<span class="grip grip-${kind}" data-grip="${kind}" title="${esc(label)}" aria-hidden="true">${GRIP_DOTS}</span>`;
+
 const STATE_LABEL = { running: 'Running', starting: 'Starting…', crashed: 'Crashed', stopped: 'Stopped' };
 
 function cardHtml(p) {
@@ -88,6 +95,7 @@ function cardHtml(p) {
     <div class="thumb" ${href ? `data-href="${esc(href)}" title="Open ${esc(href)}"` : ''}>
       ${thumb}
       <span class="pill ${p.state}">${STATE_LABEL[p.state]}${p.port ? ` · :${p.port}` : ''}</span>
+      ${GRIP('card', `Drag to move ${p.title}`)}
     </div>
     <div class="body">
       <div class="titlerow">
@@ -111,48 +119,287 @@ function cardHtml(p) {
 function sorted(list) {
   const order = { running: 0, starting: 1, crashed: 2, stopped: 3 };
   const byRecent = (a, b) => b.lastModified - a.lastModified;
+  if (sort === 'custom') return list;
   if (sort === 'name') return [...list].sort((a, b) => a.title.localeCompare(b.title));
   if (sort === 'running') return [...list].sort((a, b) => order[a.state] - order[b.state] || byRecent(a, b));
   return [...list].sort(byRecent);
 }
 
+// Every project sits in exactly one place: a section or Unsorted. Projects the
+// layout doesn't mention yet (new folders) go to the top of Unsorted.
+function normalizeLayout() {
+  const known = new Set(projects.map(p => p.id));
+  const placed = new Set([...layout.ungrouped, ...layout.sections.flatMap(s => s.items)]);
+  const fresh = projects.filter(p => !placed.has(p.id)).map(p => p.id);
+  if (fresh.length) layout.ungrouped = [...fresh, ...layout.ungrouped];
+  return id => known.has(id);
+}
+
+function groupList() {
+  return [{ id: '', name: 'Unsorted', items: layout.ungrouped }, ...layout.sections];
+}
+
+function groupEl(g) {
+  let r = groups.get(g.id);
+  if (!r) {
+    const el = document.createElement('section');
+    el.className = 'group';
+    el.dataset.section = g.id;
+    el.innerHTML = `<header class="group-head"></header><div class="grid"></div><p class="drop-hint">Drag projects here</p>`;
+    r = { el, head: el.firstElementChild, grid: el.children[1], headHtml: null };
+    groups.set(g.id, r);
+  }
+  return r;
+}
+
+function headHtml(g, count) {
+  if (!g.id) return `<h2 class="group-name static">Unsorted</h2><span class="count">${count}</span>`;
+  return `
+    ${GRIP('section', `Drag to move the ${g.name} section`)}
+    <button class="chev" data-sact="collapse" aria-expanded="${!g.collapsed}" title="${g.collapsed ? 'Expand' : 'Collapse'}">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
+    </button>
+    <h2 class="group-name"><button data-sact="rename" title="Rename section">${esc(g.name)}</button></h2>
+    <span class="count">${count}</span>
+    <button class="sec-delete" data-sact="delete" title="Remove section (its projects move to Unsorted)" aria-label="Remove section">×</button>`;
+}
+
 function render() {
+  if (dragging) return; // a poll mid-drag would yank cards around
   const q = search.value.trim().toLowerCase();
-  const visible = sorted(projects).filter(p =>
-    !q || [p.title, p.description, p.id, p.notes, ...p.stack].join(' ').toLowerCase().includes(q));
+  const exists = normalizeLayout();
+  const byId = new Map(projects.map(p => [p.id, p]));
+  const matches = p => !q || [p.title, p.description, p.id, p.notes, ...p.stack].join(' ').toLowerCase().includes(q);
 
   const running = projects.filter(p => p.state === 'running').length;
   summary.textContent = `${projects.length} projects · ${running} running`;
+  board.classList.toggle('searching', Boolean(q));
+  board.classList.toggle('has-sections', layout.sections.length > 0);
 
   // Patch cards in place so polling doesn't close menus or flash images.
-  const seen = new Set();
-  visible.forEach((p, i) => {
-    seen.add(p.id);
-    const html = cardHtml(p);
-    let r = rendered.get(p.id);
-    if (!r) {
-      const el = document.createElement('article');
-      el.className = 'card';
-      el.dataset.id = p.id;
-      r = { el, html: null };
-      rendered.set(p.id, r);
-    }
-    if (r.html !== html && !r.el.querySelector('.menu')) {
-      r.el.innerHTML = html;
-      r.html = html;
-    }
-    if (grid.children[i] !== r.el) grid.insertBefore(r.el, grid.children[i] || null);
-  });
-  for (const [id, r] of rendered) if (!seen.has(id)) { r.el.remove(); rendered.delete(id); }
+  const seenCards = new Set();
+  const seenGroups = new Set();
+  let shown = 0;
+  groupList().forEach((g, gi) => {
+    const r = groupEl(g);
+    seenGroups.add(g.id);
+    const all = g.items.filter(exists).map(id => byId.get(id));
+    const visible = sorted(all).filter(matches);
+    shown += visible.length;
 
-  let empty = grid.querySelector('.empty');
-  if (!visible.length && !empty) {
+    const html = headHtml(g, all.length);
+    if (r.headHtml !== html && !r.head.querySelector('input')) { r.head.innerHTML = html; r.headHtml = html; }
+    r.el.classList.toggle('collapsed', Boolean(g.collapsed));
+    r.el.classList.toggle('is-empty', all.length === 0);
+    r.el.classList.toggle('no-matches', Boolean(q) && visible.length === 0);
+    if (board.children[gi] !== r.el) board.insertBefore(r.el, board.children[gi] || null);
+
+    visible.forEach((p, i) => {
+      seenCards.add(p.id);
+      const cardHtmlStr = cardHtml(p);
+      let c = rendered.get(p.id);
+      if (!c) {
+        const el = document.createElement('article');
+        el.className = 'card';
+        el.dataset.id = p.id;
+        c = { el, html: null };
+        rendered.set(p.id, c);
+      }
+      if (c.html !== cardHtmlStr && !c.el.querySelector('.menu')) {
+        c.el.innerHTML = cardHtmlStr;
+        c.html = cardHtmlStr;
+      }
+      if (r.grid.children[i] !== c.el) r.grid.insertBefore(c.el, r.grid.children[i] || null);
+    });
+  });
+  for (const [id, c] of rendered) if (!seenCards.has(id)) { c.el.remove(); rendered.delete(id); }
+  for (const [id, r] of groups) if (!seenGroups.has(id)) { r.el.remove(); groups.delete(id); }
+
+  let empty = board.querySelector('.empty');
+  if (!shown && !empty) {
     empty = document.createElement('p');
     empty.className = 'empty';
-    grid.append(empty);
+    board.append(empty);
   }
-  if (empty) visible.length ? empty.remove() : (empty.textContent = q ? `Nothing matches “${search.value}”` : 'No projects found');
+  if (empty) shown ? empty.remove() : (empty.textContent = q ? `Nothing matches “${search.value}”` : 'No projects found');
 }
+
+// ---------- sections & ordering ----------
+
+async function saveLayout() {
+  try { await api('/api/layout', { method: 'PUT', body: JSON.stringify(layout) }); }
+  catch (err) { toast(`Couldn't save layout: ${err.message}`); }
+}
+
+function useCustomOrder() {
+  if (sort === 'custom') return;
+  setSort('custom');
+  toast('Switched to My order');
+}
+
+// Read the order straight from the DOM after a drop
+function layoutFromDom() {
+  const ids = grid => [...grid.querySelectorAll(':scope > .card')].map(c => c.dataset.id);
+  const old = new Map(layout.sections.map(s => [s.id, s]));
+  const sections = [];
+  let ungrouped = [];
+  for (const el of board.querySelectorAll(':scope > .group')) {
+    const id = el.dataset.section;
+    const items = ids(el.querySelector('.grid'));
+    if (!id) ungrouped = items;
+    else sections.push({ ...old.get(id), items });
+  }
+  layout = { ungrouped, sections };
+}
+
+function moveProject(id, sectionId) {
+  for (const g of groupList()) g.items.splice(0, g.items.length, ...g.items.filter(x => x !== id));
+  const target = sectionId ? layout.sections.find(s => s.id === sectionId) : null;
+  (target ? target.items : layout.ungrouped).push(id);
+  if (target) target.collapsed = false;
+  render();
+  saveLayout();
+}
+
+function addSection() {
+  const s = { id: 's' + Date.now().toString(36), name: 'New section', collapsed: false, items: [] };
+  layout.sections.push(s);
+  render();
+  saveLayout();
+  startRename(s.id);
+  groups.get(s.id)?.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function startRename(sectionId) {
+  const s = layout.sections.find(x => x.id === sectionId);
+  const r = groups.get(sectionId);
+  if (!s || !r) return;
+  const h = r.head.querySelector('.group-name');
+  const input = document.createElement('input');
+  input.className = 'rename';
+  input.value = s.name;
+  input.maxLength = 80;
+  input.setAttribute('aria-label', 'Section name');
+  h.replaceChildren(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = save => {
+    if (done) return;
+    done = true;
+    if (save && input.value.trim()) { s.name = input.value.trim(); saveLayout(); }
+    r.head.replaceChildren(); // drop the input so render() rebuilds the header
+    r.headHtml = null;
+    render();
+  };
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    if (e.key === 'Escape') { e.stopPropagation(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function deleteSection(sectionId) {
+  const s = layout.sections.find(x => x.id === sectionId);
+  if (!s) return;
+  if (s.items.length && !confirm(`Remove the “${s.name}” section? Its ${s.items.length} project${s.items.length === 1 ? '' : 's'} move to Unsorted.`)) return;
+  layout.ungrouped = [...s.items, ...layout.ungrouped];
+  layout.sections = layout.sections.filter(x => x !== s);
+  render();
+  saveLayout();
+}
+
+board.addEventListener('click', e => {
+  const btn = e.target.closest('[data-sact]');
+  if (!btn) return;
+  const id = btn.closest('.group').dataset.section;
+  const s = layout.sections.find(x => x.id === id);
+  if (btn.dataset.sact === 'collapse' && s) { s.collapsed = !s.collapsed; render(); saveLayout(); }
+  if (btn.dataset.sact === 'rename') startRename(id);
+  if (btn.dataset.sact === 'delete') deleteSection(id);
+});
+document.getElementById('newSection').addEventListener('click', addSection);
+
+// ---------- drag and drop ----------
+// Only the grips start a drag: pressing one makes its card (or section)
+// draggable until the drag ends, so clicks elsewhere behave as before.
+
+board.addEventListener('pointerdown', e => {
+  const grip = e.target.closest('[data-grip]');
+  if (!grip || board.classList.contains('searching')) return;
+  const el = grip.dataset.grip === 'card' ? grip.closest('.card') : grip.closest('.group');
+  el.draggable = true;
+  const reset = () => { if (!dragging) el.draggable = false; };
+  document.addEventListener('pointerup', reset, { once: true });
+});
+
+board.addEventListener('dragstart', e => {
+  const el = e.target;
+  if (!el.draggable) return;
+  dragging = { kind: el.classList.contains('card') ? 'card' : 'section', el };
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', el.dataset.id || el.dataset.section);
+  closeMenus();
+  requestAnimationFrame(() => { el.classList.add('is-dragging'); board.classList.add(`drag-${dragging.kind}`); });
+});
+
+// Where to insert among `items` so the dragged thing lands under the pointer
+function insertBefore(items, x, y, horizontal) {
+  for (const item of items) {
+    const r = item.getBoundingClientRect();
+    if (horizontal) {
+      if (y < r.top) return item;
+      if (y <= r.bottom && x < r.left + r.width / 2) return item;
+    } else if (y < r.top + r.height / 2) return item;
+  }
+  return null;
+}
+
+board.addEventListener('dragover', e => {
+  if (!dragging) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const { kind, el } = dragging;
+  if (kind === 'card') {
+    const group = e.target.closest('.group');
+    if (!group) return;
+    const grid = group.querySelector('.grid');
+    if (group.classList.contains('collapsed')) { if (el.parentElement !== grid) grid.append(el); return; }
+    const cards = [...grid.querySelectorAll(':scope > .card')].filter(c => c !== el);
+    const before = insertBefore(cards, e.clientX, e.clientY, true);
+    if (before ? el.nextElementSibling !== before : el !== grid.lastElementChild) grid.insertBefore(el, before);
+  } else {
+    // Sections reorder among themselves; Unsorted always stays first
+    const sections = [...board.querySelectorAll(':scope > .group')].filter(g => g.dataset.section && g !== el);
+    const before = insertBefore(sections, e.clientX, e.clientY, false);
+    if (el.nextElementSibling !== before) board.insertBefore(el, before);
+  }
+});
+
+board.addEventListener('drop', e => {
+  if (!dragging) return;
+  e.preventDefault();
+  const { kind, el } = dragging;
+  const group = el.closest('.group');
+  layoutFromDom();
+  if (kind === 'card') {
+    const s = layout.sections.find(x => x.id === group.dataset.section);
+    if (s?.collapsed) s.collapsed = false;
+    useCustomOrder();
+  }
+  dragging.dropped = true;
+});
+
+board.addEventListener('dragend', () => {
+  if (!dragging) return;
+  const { el, dropped } = dragging;
+  el.draggable = false;
+  el.classList.remove('is-dragging');
+  board.classList.remove('drag-card', 'drag-section');
+  dragging = null;
+  if (dropped) saveLayout();
+  render(); // also puts things back if the drag was cancelled
+});
 
 // ---------- actions ----------
 
@@ -219,14 +466,22 @@ function openMenu(card, p) {
     <button data-act="reveal">Reveal in Finder</button>
     <button data-act="copy">Copy folder path</button>
     <hr>
-    <button data-act="edit">Edit details…</button>`;
+    <button data-act="edit">Edit details…</button>
+    ${moveToHtml(p)}`;
   wrap.append(menu);
+}
+function moveToHtml(p) {
+  if (!layout.sections.length) return '';
+  const current = layout.sections.find(s => s.items.includes(p.id))?.id ?? '';
+  const options = groupList().filter(g => g.id !== current)
+    .map(g => `<button data-act="moveto" data-section="${esc(g.id)}">${esc(g.name)}</button>`).join('');
+  return `<hr><p class="menu-label">Move to</p>${options}`;
 }
 function closeMenus() {
   document.querySelectorAll('.menu').forEach(m => m.remove());
 }
 
-grid.addEventListener('click', e => {
+board.addEventListener('click', e => {
   const card = e.target.closest('.card');
   if (!card) return;
   const p = projects.find(x => x.id === card.dataset.id);
@@ -240,11 +495,12 @@ grid.addEventListener('click', e => {
       return;
     }
     closeMenus();
+    if (action === 'moveto') return moveProject(p.id, btn.dataset.section);
     if (!btn.disabled) act(p, action);
     return;
   }
   const thumb = e.target.closest('.thumb[data-href]');
-  if (thumb) window.open(thumb.dataset.href, '_blank', 'noopener');
+  if (thumb && !e.target.closest('[data-grip]')) window.open(thumb.dataset.href, '_blank', 'noopener');
 });
 document.addEventListener('click', e => { if (!e.target.closest('.more')) closeMenus(); });
 
@@ -298,14 +554,15 @@ logDialog.addEventListener('close', () => clearInterval(logTimer));
 
 // ---------- controls ----------
 
+function setSort(next) {
+  sort = next;
+  localStorage.setItem('launchpad.sort', sort);
+  document.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x.dataset.sort === sort));
+  render();
+}
 document.querySelectorAll('.seg button').forEach(b => {
   b.classList.toggle('on', b.dataset.sort === sort);
-  b.addEventListener('click', () => {
-    sort = b.dataset.sort;
-    localStorage.setItem('launchpad.sort', sort);
-    document.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x === b));
-    render();
-  });
+  b.addEventListener('click', () => setSort(b.dataset.sort));
 });
 search.addEventListener('input', render);
 document.getElementById('refresh').addEventListener('click', async () => { await load(true); toast('Rescanned'); });

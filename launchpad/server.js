@@ -303,7 +303,22 @@ async function listProjects(force) {
   }));
 }
 
-const EDITABLE = ['title', 'description', 'railway', 'notes', 'kind', 'port', 'command', 'path'];
+// Accepts { ungrouped: [id], sections: [{ id, name, collapsed, items: [id] }] }
+// and returns a tidy copy, or null if the shape is wrong.
+function cleanLayout(body) {
+  const ids = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string' && x.length < 200) : null);
+  const ungrouped = ids(body?.ungrouped);
+  if (!ungrouped || !Array.isArray(body.sections)) return null;
+  const sections = [];
+  for (const s of body.sections) {
+    const items = ids(s?.items);
+    if (typeof s?.id !== 'string' || !items) return null;
+    sections.push({ id: s.id.slice(0, 40), name: String(s.name ?? '').trim().slice(0, 80) || 'Untitled section', collapsed: Boolean(s.collapsed), items });
+  }
+  return { ungrouped, sections };
+}
+
+const EDITABLE = ['title','description', 'railway', 'notes', 'kind', 'port', 'command', 'path'];
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -311,6 +326,18 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (parts[0] === 'api') {
+      // Sections and manual card order, stored under "layout" in projects.json
+      if (parts[1] === 'layout' && parts.length === 2) {
+        if (req.method === 'GET') return send(res, 200, readConfig().layout || { ungrouped: [], sections: [] });
+        if (req.method === 'PUT') {
+          const layout = cleanLayout(await readBody(req));
+          if (!layout) return send(res, 400, { error: 'Invalid layout' });
+          const cfg = readConfig();
+          cfg.layout = layout;
+          writeConfig(cfg);
+          return send(res, 200, { ok: true });
+        }
+      }
       if (parts[1] === 'projects' && parts.length === 2 && req.method === 'GET') {
         return send(res, 200, await listProjects(url.searchParams.has('refresh')));
       }

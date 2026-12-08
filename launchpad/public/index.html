@@ -26,15 +26,17 @@
         <kbd>/</kbd>
       </label>
       <div class="seg" role="radiogroup" aria-label="Sort">
+        <button data-sort="custom" title="The order you arrange by dragging">My order</button>
         <button data-sort="recent" class="on">Recent</button>
         <button data-sort="name">A–Z</button>
         <button data-sort="running">Running</button>
       </div>
+      <button class="ghost" id="newSection" title="Add a section to group projects">+ New section</button>
       <button class="ghost" id="refresh" title="Rescan folders and dates">Rescan</button>
     </div>
   </header>
 
-  <main id="grid" class="grid" aria-live="polite"></main>
+  <main id="board" class="board" aria-live="polite"></main>
 
   <dialog id="editDialog">
     <form method="dialog" id="editForm">
